@@ -104,3 +104,12 @@ http_file(
     sha256 = "fb942b7870d9a88e10d063e9f52b99fa538becca761e2578887e04e5ce167e53",
     urls = ["https://github.com/k3s-io/k3s/releases/download/v1.30.4+k3s1/k3s"],
 )
+
+# Optional newer k3s minor (v1.37.3+k3s1) for consumers testing newer Kubernetes
+# APIs such as VolumeAttributesClass (RF-6). Default k3s_binary stays v1.30.4.
+http_file(
+    name = "k3s_binary_v1_37_x86_64",
+    downloaded_file_path = "k3s",
+    sha256 = "08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c",
+    urls = ["https://github.com/k3s-io/k3s/releases/download/v1.37.3+k3s1/k3s"],
+)

@@ -24,6 +24,7 @@ load(
     _firecracker_container = "firecracker_container",
     _firecracker_initramfs = "firecracker_initramfs",
     _firecracker_install_cluster_test = "firecracker_install_cluster_test",
+    _firecracker_k3s_cluster_test = "firecracker_k3s_cluster_test",
     _firecracker_k3s_test = "firecracker_k3s_test",
     _firecracker_microvm = "firecracker_microvm",
     _firecracker_renumber_test = "firecracker_renumber_test",
@@ -39,6 +40,7 @@ firecracker_microvm = _firecracker_microvm
 firecracker_test = _firecracker_test
 firecracker_container = _firecracker_container
 firecracker_k3s_test = _firecracker_k3s_test
+firecracker_k3s_cluster_test = _firecracker_k3s_cluster_test
 firecracker_cluster_test = _firecracker_cluster_test
 firecracker_renumber_test = _firecracker_renumber_test
 firecracker_install_cluster_test = _firecracker_install_cluster_test

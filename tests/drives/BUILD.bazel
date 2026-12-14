@@ -3,6 +3,7 @@
 # rate limiter accuracy.
 
 load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load(
     "//firecracker:defs.bzl",
     "firecracker_initramfs",
@@ -90,4 +91,30 @@ firecracker_test(
         "RO0_MOUNT_FAILED",
         "Kernel panic",
     ],
+)
+
+# RF-9 vhost-user-blk socket wiring smoke test.
+firecracker_microvm(
+    name = "vhost_probe_vm",
+    drives = [
+        {
+            "id": "fault0",
+            "vhost_user_socket": "$FC_DRIVE_SOCK_fault0",
+        },
+    ],
+    initrd = ":drives_initrd",
+    mem_mib = 128,
+    vcpus = 1,
+)
+
+sh_test(
+    name = "vhost_user_handshake_test",
+    size = "small",
+    srcs = ["vhost_user_handshake_test.sh"],
+    data = [":vhost_probe_vm"],
+    tags = [
+        "no-cache",
+        "requires-kvm",
+    ],
+    deps = ["@bazel_tools//tools/bash/runfiles"],
 )

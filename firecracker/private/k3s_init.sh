@@ -36,13 +36,53 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 
+# CSI Bidirectional mount propagation requires a shared root mount (RF-5).
+# BusyBox mount uses `-o rshared`; util-linux uses `--make-rshared`.
+mount --make-rshared / 2>/dev/null || mount -o rshared / 2>/dev/null || \
+  log "warning: failed to make / rshared"
+
+# Pseudo-filesystems needed by null_blk (configfs) and fault injection (debugfs).
+mkdir -p /sys/kernel/config /sys/kernel/debug
+mountpoint -q /sys/kernel/config 2>/dev/null || mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+mountpoint -q /sys/kernel/debug 2>/dev/null  || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+
 # cgroup v2 unified hierarchy. k3s requires either v1 or v2; v2 is the
 # default since the 5.x kernels firecracker now ships, and is what
-# k3s-1.30 expects.
+# k3s-1.30 expects. Enable io/cpu/memory controllers in subtree_control (RF-5).
 mkdir -p /sys/fs/cgroup
 if ! mountpoint -q /sys/fs/cgroup 2>/dev/null; then
   mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || \
     log "warning: cgroup2 mount failed; k3s may not start"
+fi
+if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+  for ctrl in +io +cpu +memory; do
+    echo "$ctrl" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  done
+fi
+
+# Apply ofd.drive_rotational=<id>:<0|1>,... via ofd.drive_map serial lookup (RF-5).
+_CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+_DMAP="$(echo "$_CMDLINE" | sed -n 's/.*ofd\.drive_map=\([^ ]*\).*/\1/p')"
+_DROT="$(echo "$_CMDLINE" | sed -n 's/.*ofd\.drive_rotational=\([^ ]*\).*/\1/p')"
+if [ -n "$_DROT" ]; then
+  _OLD_IFS="$IFS"; IFS=,
+  for _pair in $_DROT; do
+    _id="${_pair%%:*}"
+    _val="${_pair#*:}"
+    [ -n "$_id" ] && [ -n "$_val" ] || continue
+    _ser="$_id"
+    if [ -n "$_DMAP" ]; then
+      _mapped="$(echo ",$_DMAP," | sed -n "s/.*,$_id:\([^,]*\),.*/\1/p")"
+      [ -n "$_mapped" ] && _ser="$_mapped"
+    fi
+    for _bd in /sys/block/vd*; do
+      [ -d "$_bd" ] || continue
+      if [ "$(cat "$_bd/serial" 2>/dev/null || true)" = "$_ser" ] || [ "$(basename "$_bd")" = "$_id" ]; then
+        echo "$_val" > "$_bd/queue/rotational" 2>/dev/null || true
+      fi
+    done
+  done
+  IFS="$_OLD_IFS"
 fi
 
 # Hostname must be a valid k8s label value (alphanumeric + '-_.'); kubelet

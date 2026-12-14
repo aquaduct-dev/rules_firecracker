@@ -1,0 +1,101 @@
+# RF-4 / RF-5 / RF-7 / RF-8 end-to-end test for firecracker_k3s_cluster_test:
+# boots a 3-node k3s cluster with per-node drives, preloads a minimal busybox
+# OCI image + pause image, binds a PVC to a static hostPath PV, verifies RF-5
+# guest mounts (rshared, cgroups, configfs, debugfs, ublk, rotational), and
+# validates host-driver report.json reporting.
+
+load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("//firecracker:defs.bzl", "firecracker_k3s_cluster_test")
+
+go_binary(
+    name = "cluster_driver",
+    srcs = ["driver.go"],
+    pure = "on",
+    static = "on",
+)
+
+# Minimal airgap busybox layer used for both the pause sandbox image and the
+# check pod image (no external registry pulls).
+genrule(
+    name = "busybox_layer",
+    srcs = ["//firecracker:busybox_static"],
+    outs = ["busybox_layer.tar"],
+    cmd = "d=$$(mktemp -d) && mkdir -p $$d/bin && cp $< $$d/bin/busybox && chmod 0755 $$d/bin/busybox && tar --owner=0 --group=0 --mtime=@0 -C $$d -cf $@ bin && rm -rf $$d",
+)
+
+oci_image(
+    name = "pause_image",
+    architecture = "amd64",
+    entrypoint = [
+        "/bin/busybox",
+        "sh",
+        "-c",
+        "trap : TERM INT; /bin/busybox sleep 3600 & wait",
+    ],
+    os = "linux",
+    tars = [":busybox_layer"],
+)
+
+oci_load(
+    name = "pause_image_load",
+    image = ":pause_image",
+    repo_tags = ["docker.io/rancher/mirrored-pause:3.6"],
+)
+
+filegroup(
+    name = "pause_image_tarball",
+    srcs = [":pause_image_load"],
+    output_group = "tarball",
+)
+
+oci_image(
+    name = "check_image",
+    architecture = "amd64",
+    entrypoint = ["/bin/busybox", "sh"],
+    os = "linux",
+    tars = [":busybox_layer"],
+)
+
+oci_load(
+    name = "check_image_load",
+    image = ":check_image",
+    repo_tags = ["docker.io/fctest/rf-check:test"],
+)
+
+filegroup(
+    name = "check_image_tarball",
+    srcs = [":check_image_load"],
+    output_group = "tarball",
+)
+
+firecracker_k3s_cluster_test(
+    name = "k3s_cluster_driver_test",
+    extra_images = {
+        ":check_image_tarball": "rf-check.tar",
+        ":pause_image_tarball": "pause.tar",
+    },
+    mem_mib = 1536,
+    node_drives = {
+        "*": [
+            {
+                "id": "nvme0",
+                "size_mb": 64,
+                "cache": "Writeback",
+                "io_engine": "Async",
+            },
+            {
+                "id": "hdd0",
+                "size_mb": 64,
+                "cache": "Writeback",
+                "io_engine": "Async",
+                "rotational": True,
+            },
+        ],
+    },
+    nodes = 3,
+    servers = 1,
+    test_driver = ":cluster_driver",
+    timeout_seconds = 360,
+    vcpus = 2,
+)

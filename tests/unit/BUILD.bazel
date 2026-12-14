@@ -130,6 +130,14 @@ firecracker_microvm(
 )
 
 sh_test(
+    name = "net_alloc_test",
+    srcs = ["net_alloc_test.sh"],
+    data = _COMMON_DATA + ["//firecracker/private:net_alloc.sh"],
+    env = _COMMON_ENV,
+    deps = [_RUNFILES],
+)
+
+sh_test(
     name = "runner_test",
     srcs = ["runner_test.sh"],
     data = _COMMON_DATA + [

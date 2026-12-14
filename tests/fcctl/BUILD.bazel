@@ -44,6 +44,7 @@ sh_test(
     data = [
         ":fcctl_vm",
         "//firecracker:fcctl",
+        "//firecracker/private:net_alloc.sh",
     ],
     tags = [
         "local",

@@ -81,6 +81,14 @@ genrule(
     visibility = ["//visibility:public"],
 )
 
+genrule(
+    name = "k3s_binary_v1_37",
+    srcs = ["@k3s_binary_v1_37_x86_64//file"],
+    outs = ["k3s-v1.37"],
+    cmd = "cp $< $@ && chmod +x $@",
+    visibility = ["//visibility:public"],
+)
+
 # Guest PID-1 scripts, usable as the `init` of firecracker_k3s_test or the
 # `--init` of mkk3srootfs.
 alias(

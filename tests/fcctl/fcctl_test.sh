@@ -32,19 +32,26 @@ if ! sudo -n true 2>/dev/null; then skip "passwordless sudo unavailable"; fi
 
 RUNNER="$(rlocation _main/tests/fcctl/fcctl_vm)"
 FCCTL="$(rlocation _main/firecracker/fcctl)"
-[[ -x "$RUNNER" ]] || { echo "fcctl-test: runner not found" >&2; exit 1; }
-[[ -x "$FCCTL" ]]  || { echo "fcctl-test: fcctl not found" >&2; exit 1; }
+NET_ALLOC="$(rlocation _main/firecracker/private/net_alloc.sh)"
+[[ -x "$RUNNER" ]]    || { echo "fcctl-test: runner not found" >&2; exit 1; }
+[[ -x "$FCCTL" ]]     || { echo "fcctl-test: fcctl not found" >&2; exit 1; }
+[[ -f "$NET_ALLOC" ]] || { echo "fcctl-test: net_alloc.sh not found" >&2; exit 1; }
+# shellcheck disable=SC1090
+source "$NET_ALLOC"
 
 WORK="$(mktemp -d -t fc-fcctl-test.XXXXXX)"
 CTL_DIR="$WORK/ctl"
 mkdir -p "$CTL_DIR"
 export FC_CTL_DIR="$CTL_DIR"
 
-# Pick an isolated bridge/subnet for this test.
+# Allocate an isolated /24 subnet via RF-7 auto-subnet lock under /tmp/fc-subnets/.
+fc_alloc_subnet auto || { rm -rf "$WORK"; exit 1; }
 BRIDGE="fcctlt$$"
-SUBNET="10.211.63"
-GW="${SUBNET}.1/24"
-GW_IP="${SUBNET}.1"
+GW="$FC_ALLOC_SUBNET_GW"
+GW_IP="${GW%/*}"
+SUBNET="${GW_IP%.*}"
+OCT3="${SUBNET##*.}"
+OCT3_HEX="$(printf '%02X' "$OCT3")"
 TAPS=()
 PIDS=()
 printf '%s\n' "$BRIDGE" > "$CTL_DIR/bridge"
@@ -70,6 +77,7 @@ cleanup() {
   if command -v iptables >/dev/null; then
     sudo -n iptables -w -D "${FWD_RULE[@]}" 2>/dev/null || true
   fi
+  fc_release_subnet
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -103,7 +111,7 @@ for idx in 1 2 3; do
   sudo -n ip link set "$tap" up
 
   ip="${SUBNET}.1${idx}"
-  mac="06:00:AC:10:3F:1${idx}"
+  mac="06:00:AC:10:${OCT3_HEX}:1${idx}"
   ddir="$WORK/drives-${idx}"
   mkdir -p "$ddir"
 

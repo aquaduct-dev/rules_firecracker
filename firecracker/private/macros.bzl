@@ -18,9 +18,13 @@ _MKK3SROOTFS = str(Label("//firecracker:mkk3srootfs"))
 _GEN_TEST = str(Label("//firecracker:gen_test"))
 _GEN_K3S_TEST = str(Label("//firecracker:gen_k3s_test"))
 _K3S_INIT = str(Label("//firecracker:k3s_init"))
+_K3S_CLUSTER_INIT = str(Label("//firecracker:k3s_cluster_init"))
+_FCCTL = str(Label("//firecracker:fcctl"))
 _RUNNER_TPL = str(Label("//firecracker/private:runner.sh.tpl"))
 _CLUSTER_RUN = str(Label("//firecracker/private:cluster_run.sh"))
+_NET_ALLOC = str(Label("//firecracker/private:net_alloc.sh"))
 _CLUSTER_TEST_TPL = str(Label("//firecracker/private:cluster_test.sh.tpl"))
+_K3S_CLUSTER_TEST_TPL = str(Label("//firecracker/private:k3s_cluster_test.sh.tpl"))
 _RENUMBER_TEST_TPL = str(Label("//firecracker/private:cluster_renumber_test.sh.tpl"))
 _INSTALL_TEST_TPL = str(Label("//firecracker/private:cluster_install_test.sh.tpl"))
 _RUNFILES_LIB = "@bazel_tools//tools/bash/runfiles"
@@ -979,8 +983,304 @@ def firecracker_cluster_test(
     sh_test(
         name = name,
         srcs = [test_src],
-        data = [vm, _CLUSTER_RUN],
+        data = [vm, _CLUSTER_RUN, _NET_ALLOC],
         deps = [_RUNFILES_LIB],
+        size = size,
+        visibility = visibility,
+        tags = (tags or []) + _CLUSTER_TAGS,
+        **kwargs
+    )
+
+def firecracker_k3s_cluster_test(
+        name,
+        test_driver,
+        nodes = 3,
+        servers = 1,
+        node_drives = {},
+        extra_images = {},
+        extra_manifests = {},
+        extra_files = {},
+        extra_execs = {},
+        vcpus = 2,
+        mem_mib = 1536,
+        size_mb = 2048,
+        timeout_seconds = 900,
+        k3s = _DEFAULT_K3S,
+        driver_env = {},
+        collect_hook = None,
+        subnet_gw = "auto",
+        kernel = _DEFAULT_KERNEL,
+        kernel_cmdline = DEFAULT_KERNEL_CMDLINE + " init=/sbin/init",
+        busybox = _DEFAULT_BUSYBOX,
+        init = _K3S_CLUSTER_INIT,
+        firecracker = _DEFAULT_FIRECRACKER,
+        exec_properties = {"kvm": "true"},
+        size = "enormous",
+        visibility = None,
+        tags = None,
+        **kwargs):
+    """Boot a multi-node k3s cluster in Firecracker and run a host-side driver.
+
+    Combines `firecracker_cluster_test`, `firecracker_k3s_test`, RF-2
+    per-node `drives`, RF-3 `fcctl` API socket control, and RF-7 automatic
+    subnet allocation and resource preflight checks.
+
+    Nodes `1..servers` boot as k3s servers (node 1 is primary; if `servers > 1`
+    it starts with `--cluster-init`); remaining nodes boot as k3s agents.
+    Once all `nodes` report Ready, the orchestrator extracts `KUBECONFIG`
+    pointing at node 1's bridge IP and runs `test_driver` on the host with:
+
+    * `KUBECONFIG`: host-usable kubeconfig for the cluster.
+    * `FC_CTL_DIR`: control directory for `@rules_firecracker//firecracker:fcctl`.
+    * `FCCTL`: absolute path to `fcctl` (also on `PATH` alongside `kubectl`).
+    * `FC_NODES_JSON`: JSON array of `{index, name, role, ip, mac, tap, drives}`.
+    * `FC_NODES_JSON_FILE`: path to the same JSON file.
+    * `FC_GW_IP`: bridge gateway IP (where a host oracle can bind).
+    * `FC_REPORT_PATH`: path where `test_driver` writes `report.json` in the
+      `pass_conditions` contract (also passed via `--report-json=...`).
+    * `TEST_UNDECLARED_OUTPUTS_DIR`: Bazel undeclared test outputs directory.
+
+    On exit (pass or fail), the rig collects every node's serial log,
+    `fcctl.log`, `nodes.json`, `kubectl get -A -o yaml` for core objects and
+    CRDs, and runs `collect_hook` if provided, then tears down all VMs,
+    nftables partition rules, TAPs, bridge, and subnet locks.
+
+    Args:
+      name: name of the test target.
+      test_driver: host-side executable run once the cluster is Ready.
+        Invoked with `--kubeconfig=<path> --report-json=<path>`.
+      nodes: total number of microVMs in the cluster (default 3).
+      servers: number of k3s server nodes (`1..servers`, default 1).
+      node_drives: dict mapping node index string (`"1"`, `"2"`, ...) or `"*"`
+        (default for nodes without an explicit key) to a list of RF-2 drive
+        spec dicts or JSON strings.
+      extra_images: dict of `{label: file_name.tar}` preloaded into every
+        node's containerd (`/etc/images/`).
+      extra_manifests: dict of `{label: file_name.yaml}` applied on node 1
+        once the cluster is Ready.
+      extra_files: dict of `{label: absolute_path}` installed with mode 0644.
+      extra_execs: dict of `{label: absolute_path}` installed with mode 0755.
+      vcpus: vCPUs per node (default 2).
+      mem_mib: RAM in MiB per node (default 1536).
+      size_mb: rootfs ext4 size in MiB per node (default 2048).
+      timeout_seconds: total test timeout in seconds (default 900).
+      k3s: k3s binary target (default `@rules_firecracker//firecracker:k3s_binary`;
+        use `@rules_firecracker//firecracker:k3s_binary_v1_37` for k3s 1.37).
+      driver_env: dict of extra `{KEY: VALUE}` environment variables exported
+        to `test_driver`.
+      collect_hook: optional host executable invoked during artifact collection
+        before cluster teardown.
+      subnet_gw: bridge CIDR or `"auto"` (default) to claim a free `/24` in
+        `10.211.0.0/16` via `/tmp/fc-subnets/`.
+      kernel: guest kernel ELF.
+      kernel_cmdline: kernel boot arguments.
+      busybox: static busybox binary.
+      init: guest PID-1 script (default `@rules_firecracker//firecracker:k3s_cluster_init`).
+      firecracker: Firecracker binary target.
+      exec_properties: remote execution properties (default `{"kvm": "true"}`).
+      size: Bazel test size (default `"enormous"`).
+      visibility: visibility of the test target.
+      tags: extra tags added alongside cluster test tags.
+      **kwargs: passed to the `sh_test` underneath.
+    """
+    if nodes < 1:
+        fail("firecracker_k3s_cluster_test: nodes must be >= 1")
+    if servers < 1 or servers > nodes:
+        fail("firecracker_k3s_cluster_test: servers must be in 1..nodes")
+
+    rootfs_name = "_" + name + "__rootfs"
+    microvm_name = "_" + name + "__microvm"
+    node_drives_name = "_" + name + "__node_drives"
+    test_src = "_" + name + "__k3s_cluster_test.sh"
+
+    # 1. Shared k3s rootfs image (reused across all nodes; each node gets its
+    #    own writable copy persisted in FC_DRIVES_DIR/rootfs.ext4).
+    rootfs_args = [
+        "--out '$@'",
+        "--busybox '$(execpath {})'".format(busybox),
+        "--k3s '$(execpath {})'".format(k3s),
+        "--init '$(execpath {})'".format(init),
+        "--test-binary '$(execpath {})'".format(busybox),
+        "--test-binary-name dummytest",
+        "--scenario cluster",
+        "--size-mb {}".format(size_mb),
+        "--label k3scluster",
+    ]
+    rootfs_srcs = [busybox, k3s, init]
+    for label, dst in extra_manifests.items():
+        rootfs_args.append("--manifest \"$(execpath {})={}\"".format(label, dst))
+        rootfs_srcs.append(label)
+    for label, dst in extra_images.items():
+        rootfs_args.append("--image \"$(execpath {})={}\"".format(label, dst))
+        rootfs_srcs.append(label)
+    for label, dst in extra_files.items():
+        rootfs_args.append("--file \"$(execpath {})={}\"".format(label, dst))
+        rootfs_srcs.append(label)
+    for label, dst in extra_execs.items():
+        rootfs_args.append("--exec \"$(execpath {})={}\"".format(label, dst))
+        rootfs_srcs.append(label)
+
+    native.genrule(
+        name = rootfs_name,
+        srcs = _uniq(rootfs_srcs),
+        outs = [rootfs_name + ".ext4"],
+        cmd = "$(execpath {tool}) {args}".format(
+            tool = _MKK3SROOTFS,
+            args = " ".join(rootfs_args),
+        ),
+        tools = [_MKK3SROOTFS],
+        local = True,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    # 2. Shared firecracker_microvm runner (per-node drives passed at runtime
+    #    via FC_DRIVES_JSON so one runner serves heterogeneous nodes).
+    firecracker_microvm(
+        name = microvm_name,
+        kernel = kernel,
+        rootfs = ":" + rootfs_name,
+        kernel_cmdline = kernel_cmdline,
+        vcpus = vcpus,
+        mem_mib = mem_mib,
+        firecracker = firecracker,
+        tags = ["manual"],
+    )
+
+    # 3. Validate and materialize node_drives.json (collecting any drive image labels
+    #    and computing a conservative disk preflight budget).
+    norm_map = {}
+    all_img_labels = []
+    for k, dlist in (node_drives or {}).items():
+        norm_list, imgs = _validate_and_normalize_drives(dlist)
+        remapped_list = []
+        for entry in norm_list:
+            e = dict(entry)
+            if "image_rloc" in e:
+                old_ph = e["image_rloc"]
+                for ph, lbl in imgs:
+                    if ph == old_ph:
+                        new_ph = "__FC_NDRIVE_IMG_RLOC_{}__".format(len(all_img_labels))
+                        all_img_labels.append((new_ph, lbl))
+                        e["image_rloc"] = new_ph
+                        break
+            remapped_list.append(e)
+        norm_map[str(k)] = remapped_list
+
+    # Compute total configured drive budget (MiB) for RF-7 preflight check.
+    # Drives are sparse files, so we check that TEST_TMPDIR has at least the
+    # sum of configured drive sizes (capped to a reasonable floor if none).
+    total_drive_mb = 0
+    for i in range(1, nodes + 1):
+        dlist = norm_map.get(str(i), norm_map.get("*", []))
+        for d in dlist:
+            total_drive_mb += int(d.get("size_mb", 0))
+    disk_budget_mb = total_drive_mb if total_drive_mb > 0 else (nodes * 256)
+
+    node_drives_raw = json.encode(norm_map).replace("$", "$$")
+    sed_parts = []
+    nd_img_srcs = []
+    for ph, lbl in all_img_labels:
+        sed_parts.append("-e 's|{}|$(rlocationpath {})|g'".format(ph, lbl))
+        nd_img_srcs.append(lbl)
+    if sed_parts:
+        nd_cmd = "cat <<'__FC_NDRIVES_EOF__' | sed {seds} > $@\n{payload}\n__FC_NDRIVES_EOF__".format(
+            seds = " ".join(sed_parts),
+            payload = node_drives_raw,
+        )
+    else:
+        nd_cmd = "cat <<'__FC_NDRIVES_EOF__' > $@\n{payload}\n__FC_NDRIVES_EOF__".format(
+            payload = node_drives_raw,
+        )
+
+    native.genrule(
+        name = node_drives_name,
+        srcs = _uniq(nd_img_srcs),
+        outs = [node_drives_name + ".json"],
+        cmd = nd_cmd,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    # 4. Generate host orchestrator script.
+    drv_label = native.package_relative_label(test_driver)
+    drv_rloc = _rlocation_path(test_driver)
+    drv_rlocs = "{}_/{} {}".format(drv_rloc, drv_label.name, drv_rloc)
+
+    hook_rlocs = ""
+    extra_test_data = []
+    if collect_hook != None:
+        hook_label = native.package_relative_label(collect_hook)
+        hook_rloc = _rlocation_path(collect_hook)
+        hook_rlocs = "{}_/{} {}".format(hook_rloc, hook_label.name, hook_rloc)
+        extra_test_data.append(collect_hook)
+
+    env_export_lines = []
+    for ek, ev in (driver_env or {}).items():
+        env_export_lines.append("export {}={}".format(ek, _shell_quote(str(ev))))
+    env_exports_str = "; ".join(env_export_lines) if env_export_lines else ":"
+
+    gen_srcs = [_K3S_CLUSTER_TEST_TPL, _JQ, _NET_ALLOC, k3s, ":" + node_drives_name]
+    native.genrule(
+        name = name + "__gen",
+        srcs = _uniq(gen_srcs),
+        outs = [test_src],
+        cmd = (
+            "sed " +
+            "-e 's|@@RUNNER_RLOC@@|{vm_rloc}|g' " +
+            "-e 's|@@FCCTL_RLOC@@|{fcctl_rloc}|g' " +
+            "-e 's|@@JQ_RLOC@@|$(rlocationpath {jq})|g' " +
+            "-e 's|@@K3S_RLOC@@|$(rlocationpath {k3s})|g' " +
+            "-e 's|@@NET_ALLOC_RLOC@@|$(rlocationpath {net_alloc})|g' " +
+            "-e 's|@@NODE_DRIVES_RLOC@@|$(rlocationpath :{nd})|g' " +
+            "-e 's|@@DRIVER_RLOCS@@|{drv_rlocs}|g' " +
+            "-e 's|@@COLLECT_HOOK_RLOCS@@|{hook_rlocs}|g' " +
+            "-e 's|@@NODES@@|{nodes}|g' " +
+            "-e 's|@@SERVERS@@|{servers}|g' " +
+            "-e 's|@@MEM_MIB@@|{mem_mib}|g' " +
+            "-e 's|@@TIMEOUT@@|{timeout}|g' " +
+            "-e 's|@@DISK_BUDGET_MB@@|{disk_mb}|g' " +
+            "-e 's|@@SUBNET_GW@@|{subnet_gw}|g' " +
+            "-e 's|@@DRIVER_ENV_EXPORTS@@|{env_exports}|g' " +
+            "$(execpath {tpl}) > $@ && chmod +x $@"
+        ).format(
+            vm_rloc = _rlocation_path(":" + microvm_name),
+            fcctl_rloc = _rlocation_path(_FCCTL),
+            jq = _JQ,
+            k3s = k3s,
+            net_alloc = _NET_ALLOC,
+            nd = node_drives_name,
+            drv_rlocs = drv_rlocs,
+            hook_rlocs = hook_rlocs,
+            nodes = nodes,
+            servers = servers,
+            mem_mib = mem_mib,
+            timeout = timeout_seconds,
+            disk_mb = disk_budget_mb,
+            subnet_gw = subnet_gw or "auto",
+            env_exports = env_exports_str.replace("$", "$$").replace("|", "\\|"),
+            tpl = _K3S_CLUSTER_TEST_TPL,
+        ),
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    test_data = [
+        ":" + microvm_name,
+        ":" + node_drives_name,
+        test_driver,
+        _FCCTL,
+        _JQ,
+        _NET_ALLOC,
+        k3s,
+    ] + nd_img_srcs + extra_test_data
+
+    sh_test(
+        name = name,
+        srcs = [test_src],
+        data = _uniq(test_data),
+        deps = [_RUNFILES_LIB],
+        exec_properties = exec_properties,
         size = size,
         visibility = visibility,
         tags = (tags or []) + _CLUSTER_TAGS,
@@ -1063,7 +1363,7 @@ def firecracker_renumber_test(
     sh_test(
         name = name,
         srcs = [test_src],
-        data = [vm, _CLUSTER_RUN],
+        data = [vm, _CLUSTER_RUN, _NET_ALLOC],
         deps = [_RUNFILES_LIB],
         size = size,
         visibility = visibility,
