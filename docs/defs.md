@@ -284,6 +284,81 @@ Tags work the same as in `firecracker_cluster_test`.
 | <a id="firecracker_install_cluster_test-kwargs"></a>kwargs |  passed to the `sh_test` underneath.   |  none |
 
 
+<a id="firecracker_k3s_cluster_test"></a>
+
+## firecracker_k3s_cluster_test
+
+<pre>
+load("@rules_firecracker//firecracker:defs.bzl", "firecracker_k3s_cluster_test")
+
+firecracker_k3s_cluster_test(<a href="#firecracker_k3s_cluster_test-name">name</a>, <a href="#firecracker_k3s_cluster_test-test_driver">test_driver</a>, <a href="#firecracker_k3s_cluster_test-nodes">nodes</a>, <a href="#firecracker_k3s_cluster_test-servers">servers</a>, <a href="#firecracker_k3s_cluster_test-node_drives">node_drives</a>, <a href="#firecracker_k3s_cluster_test-extra_images">extra_images</a>,
+                             <a href="#firecracker_k3s_cluster_test-extra_manifests">extra_manifests</a>, <a href="#firecracker_k3s_cluster_test-extra_files">extra_files</a>, <a href="#firecracker_k3s_cluster_test-extra_execs">extra_execs</a>, <a href="#firecracker_k3s_cluster_test-vcpus">vcpus</a>, <a href="#firecracker_k3s_cluster_test-mem_mib">mem_mib</a>, <a href="#firecracker_k3s_cluster_test-size_mb">size_mb</a>,
+                             <a href="#firecracker_k3s_cluster_test-timeout_seconds">timeout_seconds</a>, <a href="#firecracker_k3s_cluster_test-k3s">k3s</a>, <a href="#firecracker_k3s_cluster_test-driver_env">driver_env</a>, <a href="#firecracker_k3s_cluster_test-collect_hook">collect_hook</a>, <a href="#firecracker_k3s_cluster_test-subnet_gw">subnet_gw</a>, <a href="#firecracker_k3s_cluster_test-kernel">kernel</a>,
+                             <a href="#firecracker_k3s_cluster_test-kernel_cmdline">kernel_cmdline</a>, <a href="#firecracker_k3s_cluster_test-busybox">busybox</a>, <a href="#firecracker_k3s_cluster_test-init">init</a>, <a href="#firecracker_k3s_cluster_test-firecracker">firecracker</a>, <a href="#firecracker_k3s_cluster_test-exec_properties">exec_properties</a>, <a href="#firecracker_k3s_cluster_test-size">size</a>,
+                             <a href="#firecracker_k3s_cluster_test-visibility">visibility</a>, <a href="#firecracker_k3s_cluster_test-tags">tags</a>, <a href="#firecracker_k3s_cluster_test-kwargs">**kwargs</a>)
+</pre>
+
+Boot a multi-node k3s cluster in Firecracker and run a host-side driver.
+
+Combines `firecracker_cluster_test`, `firecracker_k3s_test`, RF-2
+per-node `drives`, RF-3 `fcctl` API socket control, and RF-7 automatic
+subnet allocation and resource preflight checks.
+
+Nodes `1..servers` boot as k3s servers (node 1 is primary; if `servers > 1`
+it starts with `--cluster-init`); remaining nodes boot as k3s agents.
+Once all `nodes` report Ready, the orchestrator extracts `KUBECONFIG`
+pointing at node 1's bridge IP and runs `test_driver` on the host with:
+
+* `KUBECONFIG`: host-usable kubeconfig for the cluster.
+* `FC_CTL_DIR`: control directory for `@rules_firecracker//firecracker:fcctl`.
+* `FCCTL`: absolute path to `fcctl` (also on `PATH` alongside `kubectl`).
+* `FC_NODES_JSON`: JSON array of `{index, name, role, ip, mac, tap, drives}`.
+* `FC_NODES_JSON_FILE`: path to the same JSON file.
+* `FC_GW_IP`: bridge gateway IP (where a host oracle can bind).
+* `FC_REPORT_PATH`: path where `test_driver` writes `report.json` in the
+  `pass_conditions` contract (also passed via `--report-json=...`).
+* `TEST_UNDECLARED_OUTPUTS_DIR`: Bazel undeclared test outputs directory.
+
+On exit (pass or fail), the rig collects every node's serial log,
+`fcctl.log`, `nodes.json`, `kubectl get -A -o yaml` for core objects and
+CRDs, and runs `collect_hook` if provided, then tears down all VMs,
+nftables partition rules, TAPs, bridge, and subnet locks.
+
+
+**PARAMETERS**
+
+
+| Name  | Description | Default Value |
+| :------------- | :------------- | :------------- |
+| <a id="firecracker_k3s_cluster_test-name"></a>name |  name of the test target.   |  none |
+| <a id="firecracker_k3s_cluster_test-test_driver"></a>test_driver |  host-side executable run once the cluster is Ready. Invoked with `--kubeconfig=<path> --report-json=<path>`.   |  none |
+| <a id="firecracker_k3s_cluster_test-nodes"></a>nodes |  total number of microVMs in the cluster (default 3).   |  `3` |
+| <a id="firecracker_k3s_cluster_test-servers"></a>servers |  number of k3s server nodes (`1..servers`, default 1).   |  `1` |
+| <a id="firecracker_k3s_cluster_test-node_drives"></a>node_drives |  dict mapping node index string (`"1"`, `"2"`, ...) or `"*"` (default for nodes without an explicit key) to a list of RF-2 drive spec dicts or JSON strings.   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-extra_images"></a>extra_images |  dict of `{label: file_name.tar}` preloaded into every node's containerd (`/etc/images/`).   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-extra_manifests"></a>extra_manifests |  dict of `{label: file_name.yaml}` applied on node 1 once the cluster is Ready.   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-extra_files"></a>extra_files |  dict of `{label: absolute_path}` installed with mode 0644.   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-extra_execs"></a>extra_execs |  dict of `{label: absolute_path}` installed with mode 0755.   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-vcpus"></a>vcpus |  vCPUs per node (default 2).   |  `2` |
+| <a id="firecracker_k3s_cluster_test-mem_mib"></a>mem_mib |  RAM in MiB per node (default 1536).   |  `1536` |
+| <a id="firecracker_k3s_cluster_test-size_mb"></a>size_mb |  rootfs ext4 size in MiB per node (default 2048).   |  `2048` |
+| <a id="firecracker_k3s_cluster_test-timeout_seconds"></a>timeout_seconds |  total test timeout in seconds (default 900).   |  `900` |
+| <a id="firecracker_k3s_cluster_test-k3s"></a>k3s |  k3s binary target (default `@rules_firecracker//firecracker:k3s_binary`; use `@rules_firecracker//firecracker:k3s_binary_v1_37` for k3s 1.37).   |  `"@@//firecracker:k3s_binary"` |
+| <a id="firecracker_k3s_cluster_test-driver_env"></a>driver_env |  dict of extra `{KEY: VALUE}` environment variables exported to `test_driver`.   |  `{}` |
+| <a id="firecracker_k3s_cluster_test-collect_hook"></a>collect_hook |  optional host executable invoked during artifact collection before cluster teardown.   |  `None` |
+| <a id="firecracker_k3s_cluster_test-subnet_gw"></a>subnet_gw |  bridge CIDR or `"auto"` (default) to claim a free `/24` in `10.211.0.0/16` via `/tmp/fc-subnets/`.   |  `"auto"` |
+| <a id="firecracker_k3s_cluster_test-kernel"></a>kernel |  guest kernel ELF.   |  `"@@//firecracker:vmlinux"` |
+| <a id="firecracker_k3s_cluster_test-kernel_cmdline"></a>kernel_cmdline |  kernel boot arguments.   |  `"console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on init=/sbin/init"` |
+| <a id="firecracker_k3s_cluster_test-busybox"></a>busybox |  static busybox binary.   |  `"@@//firecracker:busybox_static"` |
+| <a id="firecracker_k3s_cluster_test-init"></a>init |  guest PID-1 script (default `@rules_firecracker//firecracker:k3s_cluster_init`).   |  `"@@//firecracker:k3s_cluster_init"` |
+| <a id="firecracker_k3s_cluster_test-firecracker"></a>firecracker |  Firecracker binary target.   |  `"@@//firecracker:firecracker"` |
+| <a id="firecracker_k3s_cluster_test-exec_properties"></a>exec_properties |  remote execution properties (default `{"kvm": "true"}`).   |  `{"kvm": "true"}` |
+| <a id="firecracker_k3s_cluster_test-size"></a>size |  Bazel test size (default `"enormous"`).   |  `"enormous"` |
+| <a id="firecracker_k3s_cluster_test-visibility"></a>visibility |  visibility of the test target.   |  `None` |
+| <a id="firecracker_k3s_cluster_test-tags"></a>tags |  extra tags added alongside cluster test tags.   |  `None` |
+| <a id="firecracker_k3s_cluster_test-kwargs"></a>kwargs |  passed to the `sh_test` underneath.   |  none |
+
+
 <a id="firecracker_k3s_test"></a>
 
 ## firecracker_k3s_test
@@ -372,8 +447,8 @@ firecracker_k3s_test(
 <pre>
 load("@rules_firecracker//firecracker:defs.bzl", "firecracker_microvm")
 
-firecracker_microvm(<a href="#firecracker_microvm-name">name</a>, <a href="#firecracker_microvm-kernel">kernel</a>, <a href="#firecracker_microvm-initrd">initrd</a>, <a href="#firecracker_microvm-rootfs">rootfs</a>, <a href="#firecracker_microvm-extra_drive">extra_drive</a>, <a href="#firecracker_microvm-kernel_cmdline">kernel_cmdline</a>, <a href="#firecracker_microvm-vcpus">vcpus</a>, <a href="#firecracker_microvm-mem_mib">mem_mib</a>,
-                    <a href="#firecracker_microvm-firecracker">firecracker</a>, <a href="#firecracker_microvm-visibility">visibility</a>, <a href="#firecracker_microvm-tags">tags</a>, <a href="#firecracker_microvm-kwargs">**kwargs</a>)
+firecracker_microvm(<a href="#firecracker_microvm-name">name</a>, <a href="#firecracker_microvm-kernel">kernel</a>, <a href="#firecracker_microvm-initrd">initrd</a>, <a href="#firecracker_microvm-rootfs">rootfs</a>, <a href="#firecracker_microvm-extra_drive">extra_drive</a>, <a href="#firecracker_microvm-drives">drives</a>, <a href="#firecracker_microvm-kernel_cmdline">kernel_cmdline</a>, <a href="#firecracker_microvm-vcpus">vcpus</a>,
+                    <a href="#firecracker_microvm-mem_mib">mem_mib</a>, <a href="#firecracker_microvm-firecracker">firecracker</a>, <a href="#firecracker_microvm-visibility">visibility</a>, <a href="#firecracker_microvm-tags">tags</a>, <a href="#firecracker_microvm-kwargs">**kwargs</a>)
 </pre>
 
 Create a target you can `bazel run` to boot a VM.
@@ -381,7 +456,8 @@ Create a target you can `bazel run` to boot a VM.
 The VM's console prints to your terminal. Running it needs `/dev/kvm`.
 The launcher finds the kernel, the boot image and the firecracker binary
 in its runfiles, writes a `vm.json` config into a new temp directory, and
-runs `firecracker --no-api --config-file vm.json`.
+runs `firecracker --no-api --config-file vm.json` (or with `--api-sock`
+when `FC_API=1`).
 
 Set exactly one of `initrd` or `rootfs`:
 
@@ -390,6 +466,17 @@ Set exactly one of `initrd` or `rootfs`:
 * `rootfs` boots the ext4 image as `/dev/vda` and adds `root=/dev/vda`
   to the command line. The image is copied first, so the VM can write
   to it. If you set `extra_drive`, it's `/dev/vdb`.
+
+Additional block devices can be attached with `drives`: a list of dicts
+or JSON object strings describing blank sparse drives (materialized at
+runtime via `truncate`), image-backed drives, rate-limited drives, or
+vhost-user-blk drives (`vhost_user_socket`). Firecracker v1.17.0 serves
+`VIRTIO_BLK_T_GET_ID` (`/sys/block/vdX/serial`) using the host backing
+file's `st_dev`/`st_rdev`/`st_ino` (stable across restarts when
+`FC_DRIVES_DIR` is used); the launcher also passes
+`ofd.drive_map=<id>:<serial>,...` on the kernel command line and records
+each drive's `serial` and `guest_dev` in `$FC_CTL_DIR/<idx>/drives.json`
+so guests can map logical drive IDs to `/dev/vdX` unambiguously.
 
 These environment variables change what happens when you run it:
 
@@ -401,8 +488,17 @@ These environment variables change what happens when you run it:
 * `FC_CMDLINE_EXTRA`: add arguments to the kernel command line, like
   `ip=...`.
 * `FC_PERSIST_DISK=<path>`: rootfs mode only. Attach this host file
-  directly as the last disk (`/dev/vdb`, or `/dev/vdc` after an
-  `extra_drive`). Changes survive reboots.
+  directly as a disk after `extra_drive`. Changes survive reboots.
+* `FC_DRIVES_DIR=<dir>`: materialize `drives` backing files inside
+  `<dir>/<id>.img` (reusing existing files across restarts).
+* `FC_PERSIST_ROOTFS=1`: with `FC_DRIVES_DIR`, persist `rootfs.ext4`
+  inside `FC_DRIVES_DIR` across `fcctl restart`.
+* `FC_DRIVES_JSON=<json|path>`: runtime JSON array of additional (or
+  override) drive specs merged by `id`.
+* `FC_API=1`, `FC_CTL_DIR=<dir>`, `FC_NODE_IDX=<idx>`: start Firecracker
+  with `--api-sock` instead of `--no-api` and write control metadata
+  (`pid`, `api.sock`, `tap`, `drives.json`, `launch.env`) under
+  `<dir>/<idx>/` for `@rules_firecracker//firecracker:fcctl`.
 * `FC_BOOT_DISK=<path>`, `FC_ROOT_PART`: boot from a partitioned disk
   image instead. The root partition defaults to `/dev/vda2`.
 * `FC_FIRECRACKER=<path>`: run this firecracker binary instead of the
@@ -431,6 +527,7 @@ firecracker_microvm(
 | <a id="firecracker_microvm-initrd"></a>initrd |  an initramfs to boot from. Don't set it together with `rootfs`.   |  `None` |
 | <a id="firecracker_microvm-rootfs"></a>rootfs |  an ext4 image to boot from. Don't set it together with `initrd`.   |  `None` |
 | <a id="firecracker_microvm-extra_drive"></a>extra_drive |  one more writable disk image. It's copied first, so the Bazel output isn't changed. It's `/dev/vda` when booting from an initrd and `/dev/vdb` when booting from a rootfs.   |  `None` |
+| <a id="firecracker_microvm-drives"></a>drives |  list of drive spec dicts or JSON object strings. Keys: `id` (required, <=20 chars), `size_mb` (sparse blank drive created at runtime), `image` (Bazel target copied at runtime), `rate` (`{bw_mbps, iops, burst_bw_mb, burst_ops}`), `cache` (`"Writeback"` default, or `"Unsafe"`), `io_engine` (`"Async"` default, or `"Sync"`), `read_only` (bool), `discard` (bool, requires `"Sync"`), `blk_size` (int), `rotational` (bool), `vhost_user_socket` (socket path or `"$ENV_VAR"`).   |  `[]` |
 | <a id="firecracker_microvm-kernel_cmdline"></a>kernel_cmdline |  kernel boot arguments. Default `console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on`.   |  `"console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on"` |
 | <a id="firecracker_microvm-vcpus"></a>vcpus |  number of vCPUs.   |  `1` |
 | <a id="firecracker_microvm-mem_mib"></a>mem_mib |  guest memory in MiB.   |  `256` |

@@ -23,7 +23,13 @@
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/sbin:/sbin:${PATH:-/usr/bin:/bin}"
 
-RUNNER="" BRIDGE="ofdbr0" GW="10.211.55.1/24" TIMEOUT="120" LOGDIR="" PERSIST_DIR="" BOOT_DISK_DIR=""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -f "${SCRIPT_DIR}/net_alloc.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/net_alloc.sh"
+fi
+
+RUNNER="" BRIDGE="ofdbr0" GW="auto" TIMEOUT="120" LOGDIR="" PERSIST_DIR="" BOOT_DISK_DIR=""
 NODES=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,6 +54,14 @@ done
 [ -n "$RUNNER" ] || { echo "cluster_run: --runner required" >&2; exit 2; }
 [ -n "$LOGDIR" ] || LOGDIR="$(mktemp -d -t fc-cluster.XXXXXX)"
 mkdir -p "$LOGDIR"
+if [[ -z "$GW" || "$GW" == "auto" ]]; then
+  if declare -F fc_alloc_subnet >/dev/null 2>&1; then
+    fc_alloc_subnet auto || exit 1
+    GW="$FC_ALLOC_SUBNET_GW"
+  else
+    GW="10.211.55.1/24"
+  fi
+fi
 GW_IP="${GW%/*}"
 MASK_CIDR="${GW#*/}"
 # Convert CIDR to dotted netmask for the ip= cmdline (kernel accepts both,
@@ -64,6 +78,7 @@ cleanup() {
   for t in "${TAPS[@]:-}"; do sudo -n ip link del "$t" 2>/dev/null; done
   sudo -n ip link del "$BRIDGE" 2>/dev/null
   if command -v iptables >/dev/null; then sudo -n iptables -w -D "${FWD_RULE[@]}" 2>/dev/null; fi
+  if declare -F fc_release_subnet >/dev/null 2>&1; then fc_release_subnet; fi
 }
 trap cleanup EXIT
 
