@@ -1,0 +1,93 @@
+# RF-2 / RF-8 multi-drive tests: multiple drives, virtio serial exposure,
+# read-only image drives, Writeback flush, Sync+discard, and guest-observed
+# rate limiter accuracy.
+
+load("@rules_go//go:def.bzl", "go_binary")
+load(
+    "//firecracker:defs.bzl",
+    "firecracker_initramfs",
+    "firecracker_microvm",
+    "firecracker_rootfs",
+    "firecracker_test",
+)
+
+go_binary(
+    name = "drive_check",
+    srcs = ["drive_check.go"],
+    pure = "on",
+    static = "on",
+)
+
+firecracker_rootfs(
+    name = "seed_disk",
+    files = {"//tests/vm:payload.txt": "/data/payload.txt"},
+    label = "roseed",
+    size_mb = 8,
+)
+
+firecracker_initramfs(
+    name = "drives_initrd",
+    execs = {":drive_check": "/sbin/drive_check"},
+    init = "drives_init.sh",
+)
+
+firecracker_microvm(
+    name = "drives_vm",
+    drives = [
+        {
+            "id": "nvme0",
+            "size_mb": 64,
+            "cache": "Writeback",
+            "io_engine": "Async",
+        },
+        {
+            "id": "hdd0",
+            "size_mb": 64,
+            "cache": "Writeback",
+            "io_engine": "Async",
+            "rotational": True,
+            "rate": {
+                "bw_mbps": 8,
+                "iops": 0,
+            },
+        },
+        {
+            "id": "sync0",
+            "size_mb": 64,
+            "cache": "Writeback",
+            "io_engine": "Sync",
+            "discard": True,
+        },
+        {
+            "id": "ro0",
+            "image": ":seed_disk",
+            "read_only": True,
+            "cache": "Writeback",
+            "io_engine": "Async",
+        },
+    ],
+    initrd = ":drives_initrd",
+    mem_mib = 256,
+    vcpus = 2,
+)
+
+firecracker_test(
+    name = "drives_test",
+    expect_markers = [
+        "DRIVES_SERIALS_OK",
+        "DRIVE_RO_OK",
+        "DRIVE_WRITEBACK_OK",
+        "DRIVE_SYNC_DISCARD_OK",
+        "DRIVE_RATE_LIMITER_OK",
+        "DRIVES_TEST_PASS",
+        "RO0_PAYLOAD=payload-from-rootfs-image",
+        "ofd.drive_rotational=hdd0:1",
+    ],
+    microvm = ":drives_vm",
+    timeout_seconds = 60,
+    unexpected_markers = [
+        "DRIVES_FAIL",
+        "RO0_MOUNT_FAILED",
+        "Kernel panic",
+    ],
+)

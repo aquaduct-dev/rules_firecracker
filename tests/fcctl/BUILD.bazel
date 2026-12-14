@@ -1,0 +1,56 @@
+# RF-3 / RF-8 end-to-end tests for @rules_firecracker//firecracker:fcctl.
+# Tagged manual + local + no-sandbox (needs host bridge/TAP/nft + /dev/kvm).
+
+load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(
+    "//firecracker:defs.bzl",
+    "firecracker_initramfs",
+    "firecracker_microvm",
+)
+
+go_binary(
+    name = "fcctl_agent",
+    srcs = ["fcctl_agent.go"],
+    pure = "on",
+    static = "on",
+)
+
+firecracker_initramfs(
+    name = "fcctl_initrd",
+    execs = {":fcctl_agent": "/sbin/fcctl_agent"},
+    init = "fcctl_guest_init.sh",
+)
+
+firecracker_microvm(
+    name = "fcctl_vm",
+    drives = [
+        {
+            "id": "data0",
+            "size_mb": 32,
+            "cache": "Writeback",
+            "io_engine": "Async",
+        },
+    ],
+    initrd = ":fcctl_initrd",
+    mem_mib = 192,
+    vcpus = 1,
+)
+
+sh_test(
+    name = "fcctl_test",
+    size = "large",
+    srcs = ["fcctl_test.sh"],
+    data = [
+        ":fcctl_vm",
+        "//firecracker:fcctl",
+    ],
+    tags = [
+        "local",
+        "manual",
+        "no-cache",
+        "no-sandbox",
+        "requires-kvm",
+    ],
+    deps = ["@bazel_tools//tools/bash/runfiles"],
+)

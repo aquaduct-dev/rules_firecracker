@@ -1,0 +1,53 @@
+# RF-1 / RF-8 kernel verification tests: checks /proc/config.gz for every
+# required storage/fault-injection option, verifies configfs/debugfs,
+# null_blk, scsi_debug, device-mapper, and runs a ublk recovery-flag smoke test.
+
+load("@rules_go//go:def.bzl", "go_binary")
+load(
+    "//firecracker:defs.bzl",
+    "firecracker_initramfs",
+    "firecracker_microvm",
+    "firecracker_test",
+)
+
+go_binary(
+    name = "ublk_smoke",
+    srcs = ["ublk_smoke.go"],
+    pure = "on",
+    static = "on",
+)
+
+firecracker_initramfs(
+    name = "kernel_initrd",
+    execs = {":ublk_smoke": "/sbin/ublk_smoke"},
+    init = "kernel_init.sh",
+)
+
+firecracker_microvm(
+    name = "kernel_vm",
+    initrd = ":kernel_initrd",
+    mem_mib = 256,
+    vcpus = 2,
+)
+
+firecracker_test(
+    name = "kernel_config_and_ublk_test",
+    expect_markers = [
+        "KERNEL_CONFIG_OK",
+        "KERNEL_PSEUDOFS_OK",
+        "KERNEL_NULLBLK_OK",
+        "KERNEL_SCSIDEBUG_OK",
+        "KERNEL_DM_OK",
+        "UBLK_ADD_DEV_OK",
+        "UBLK_RECOVERY_FLAGS_OK",
+        "UBLK_SMOKE_OK",
+        "KERNEL_TEST_PASS",
+    ],
+    microvm = ":kernel_vm",
+    timeout_seconds = 45,
+    unexpected_markers = [
+        "KERNEL_CHECK_FAIL",
+        "UBLK_SMOKE_FAIL",
+        "Kernel panic",
+    ],
+)

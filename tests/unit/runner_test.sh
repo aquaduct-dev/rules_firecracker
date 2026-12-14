@@ -11,6 +11,7 @@ JQ="$(rlocation "$JQ_RLOC")"
 INITRD_VM="$(rlocation _main/tests/unit/fake_initrd_vm)"
 ROOTFS_VM="$(rlocation _main/tests/unit/fake_rootfs_vm)"
 ROOTFS_EXTRA_VM="$(rlocation _main/tests/unit/fake_rootfs_extra_vm)"
+DRIVES_VM="$(rlocation _main/tests/unit/fake_drives_vm)"
 D="$T/dump"; mkdir -p "$D"
 
 boot() { # boot RUNNER [ENV=VAL...] — runs with an empty-ish PATH
@@ -102,5 +103,49 @@ env -u RUNFILES_MANIFEST_FILE RUNFILES_DIR="$rel" FAKE_FC_DUMP="$D" PATH=/usr/bi
 assert_rc 0 $? "relative RUNFILES_DIR works"
 assert_contains "$T/out" "RESOLVES:vmlinux.bin" "kernel symlink resolves with a relative RUNFILES_DIR"
 cd /
+
+# --- RF-2 multi-drive specs, rate limiter, vhost_user_socket, FC_DRIVES_DIR ---
+DDR="$T/drives_dir"
+boot "$DRIVES_VM" FC_DRIVES_DIR="$DDR" FC_DRIVE_SOCK_fault0="/tmp/fake-fault0.sock"
+assert_rc 0 "$rc" "RF-2 drives launcher succeeds"
+[[ "$(j '.drives | length')" == 4 ]] && pass "4 RF-2 drives attached" || fail "drives len=$(j '.drives | length')"
+[[ "$(j '.drives[0].drive_id')" == nvme0 && "$(j '.drives[0].cache_type')" == Writeback && "$(j '.drives[0].io_engine')" == Async ]] \
+  && pass "nvme0 Writeback+Async" || fail "nvme0=$(j '.drives[0]')"
+[[ "$(j '.drives[1].drive_id')" == hdd0 && "$(j '.drives[1].rate_limiter.bandwidth.size')" == 157286400 && "$(j '.drives[1].rate_limiter.ops.size')" == 120 && "$(j '.drives[1].rate_limiter.ops.one_time_burst')" == 200 ]] \
+  && pass "hdd0 rate_limiter buckets" || fail "hdd0=$(j '.drives[1]')"
+[[ "$(j '.drives[2].drive_id')" == seed0 && "$(j '.drives[2].is_read_only')" == true && "$(j '.drives[2].io_engine')" == Sync ]] \
+  && pass "seed0 image read_only Sync" || fail "seed0=$(j '.drives[2]')"
+[[ "$(j '.drives[3].drive_id')" == fault0 && "$(j '.drives[3].socket')" == "/tmp/fake-fault0.sock" && "$(j '.drives[3] | has("path_on_host")')" == false && "$(j '.drives[3] | has("io_engine")')" == false ]] \
+  && pass "fault0 vhost-user-blk omits virtio-blk-only fields" || fail "fault0=$(j '.drives[3]')"
+[[ "$(j '."boot-source".boot_args')" == *"ofd.drive_map="* && "$(j '."boot-source".boot_args')" == *"ofd.drive_rotational=hdd0:1"* ]] \
+  && pass "ofd.drive_map + ofd.drive_rotational on cmdline" || fail "boot_args=$(j '."boot-source".boot_args')"
+[[ -f "$DDR/nvme0.img" && -f "$DDR/hdd0.img" && -f "$DDR/seed0.img" ]] \
+  && pass "FC_DRIVES_DIR materialized backing images" || fail "FC_DRIVES_DIR missing files"
+
+# FC_DRIVES_DIR reuses existing files without clobbering them across boots.
+printf 'PERSIST_MARKER' > "$DDR/nvme0.img"
+boot "$DRIVES_VM" FC_DRIVES_DIR="$DDR" FC_DRIVE_SOCK_fault0="/tmp/fake-fault0.sock"
+[[ "$(cat "$DDR/nvme0.img")" == "PERSIST_MARKER" ]] \
+  && pass "FC_DRIVES_DIR preserves existing drive across restarts" || fail "FC_DRIVES_DIR clobbered nvme0.img"
+
+# Missing FC_DRIVE_SOCK_<id> fails cleanly.
+boot "$DRIVES_VM" FC_DRIVES_DIR="$DDR"
+assert_rc 1 "$rc" "unset vhost_user_socket env var fails"
+
+# Runtime FC_DRIVES_JSON merges/appends new drives.
+boot "$ROOTFS_VM" FC_DRIVES_JSON='[{"id":"dyn0","size_mb":2,"discard":true}]'
+assert_rc 0 "$rc" "runtime FC_DRIVES_JSON"
+[[ "$(j '.drives[1].drive_id')" == dyn0 && "$(j '.drives[1].discard')" == true && "$(j '.drives[1].io_engine')" == Sync ]] \
+  && pass "FC_DRIVES_JSON discard auto-selects Sync" || fail "dyn0=$(j '.drives[1]')"
+
+# --- RF-3 FC_API=1 + FC_CTL_DIR ----------------------------------------------
+CDIR="$T/ctl"
+boot "$DRIVES_VM" FC_API=1 FC_CTL_DIR="$CDIR" FC_NODE_IDX=2 FC_DRIVES_DIR="$DDR" FC_TAP=fctap2 FC_DRIVE_SOCK_fault0="/tmp/fake-fault0.sock"
+assert_rc 0 "$rc" "FC_API=1 launcher succeeds"
+assert_contains "$T/out" "FAKE_FIRECRACKER_ARGS=--api-sock "
+[[ -f "$CDIR/2/drives.json" && -f "$CDIR/2/launch.env" && -f "$CDIR/2/pid" && "$(cat "$CDIR/2/tap")" == "fctap2" ]] \
+  && pass "FC_CTL_DIR metadata written (drives.json, launch.env, pid, tap)" || fail "FC_CTL_DIR missing files"
+[[ "$("$JQ" -r '.[0].serial // empty' "$CDIR/2/drives.json")" != "" ]] \
+  && pass "drives.json records predicted virtio serial" || fail "drives.json missing serial"
 
 finish

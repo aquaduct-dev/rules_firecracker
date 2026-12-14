@@ -113,3 +113,12 @@ alias(
     "gen_test",
     "gen_k3s_test",
 ]]
+
+# Host-side fault and lifecycle controller for API-enabled microVMs (RF-3).
+sh_binary(
+    name = "fcctl",
+    srcs = ["//firecracker/private:fcctl.sh"],
+    data = [":jq"],
+    deps = ["@bazel_tools//tools/bash/runfiles"],
+    visibility = ["//visibility:public"],
+)

@@ -372,8 +372,8 @@ firecracker_k3s_test(
 <pre>
 load("@rules_firecracker//firecracker:defs.bzl", "firecracker_microvm")
 
-firecracker_microvm(<a href="#firecracker_microvm-name">name</a>, <a href="#firecracker_microvm-kernel">kernel</a>, <a href="#firecracker_microvm-initrd">initrd</a>, <a href="#firecracker_microvm-rootfs">rootfs</a>, <a href="#firecracker_microvm-extra_drive">extra_drive</a>, <a href="#firecracker_microvm-kernel_cmdline">kernel_cmdline</a>, <a href="#firecracker_microvm-vcpus">vcpus</a>, <a href="#firecracker_microvm-mem_mib">mem_mib</a>,
-                    <a href="#firecracker_microvm-firecracker">firecracker</a>, <a href="#firecracker_microvm-visibility">visibility</a>, <a href="#firecracker_microvm-tags">tags</a>, <a href="#firecracker_microvm-kwargs">**kwargs</a>)
+firecracker_microvm(<a href="#firecracker_microvm-name">name</a>, <a href="#firecracker_microvm-kernel">kernel</a>, <a href="#firecracker_microvm-initrd">initrd</a>, <a href="#firecracker_microvm-rootfs">rootfs</a>, <a href="#firecracker_microvm-extra_drive">extra_drive</a>, <a href="#firecracker_microvm-drives">drives</a>, <a href="#firecracker_microvm-kernel_cmdline">kernel_cmdline</a>, <a href="#firecracker_microvm-vcpus">vcpus</a>,
+                    <a href="#firecracker_microvm-mem_mib">mem_mib</a>, <a href="#firecracker_microvm-firecracker">firecracker</a>, <a href="#firecracker_microvm-visibility">visibility</a>, <a href="#firecracker_microvm-tags">tags</a>, <a href="#firecracker_microvm-kwargs">**kwargs</a>)
 </pre>
 
 Create a target you can `bazel run` to boot a VM.
@@ -381,7 +381,8 @@ Create a target you can `bazel run` to boot a VM.
 The VM's console prints to your terminal. Running it needs `/dev/kvm`.
 The launcher finds the kernel, the boot image and the firecracker binary
 in its runfiles, writes a `vm.json` config into a new temp directory, and
-runs `firecracker --no-api --config-file vm.json`.
+runs `firecracker --no-api --config-file vm.json` (or with `--api-sock`
+when `FC_API=1`).
 
 Set exactly one of `initrd` or `rootfs`:
 
@@ -390,6 +391,17 @@ Set exactly one of `initrd` or `rootfs`:
 * `rootfs` boots the ext4 image as `/dev/vda` and adds `root=/dev/vda`
   to the command line. The image is copied first, so the VM can write
   to it. If you set `extra_drive`, it's `/dev/vdb`.
+
+Additional block devices can be attached with `drives`: a list of dicts
+or JSON object strings describing blank sparse drives (materialized at
+runtime via `truncate`), image-backed drives, rate-limited drives, or
+vhost-user-blk drives (`vhost_user_socket`). Firecracker v1.17.0 serves
+`VIRTIO_BLK_T_GET_ID` (`/sys/block/vdX/serial`) using the host backing
+file's `st_dev`/`st_rdev`/`st_ino` (stable across restarts when
+`FC_DRIVES_DIR` is used); the launcher also passes
+`ofd.drive_map=<id>:<serial>,...` on the kernel command line and records
+each drive's `serial` and `guest_dev` in `$FC_CTL_DIR/<idx>/drives.json`
+so guests can map logical drive IDs to `/dev/vdX` unambiguously.
 
 These environment variables change what happens when you run it:
 
@@ -401,8 +413,17 @@ These environment variables change what happens when you run it:
 * `FC_CMDLINE_EXTRA`: add arguments to the kernel command line, like
   `ip=...`.
 * `FC_PERSIST_DISK=<path>`: rootfs mode only. Attach this host file
-  directly as the last disk (`/dev/vdb`, or `/dev/vdc` after an
-  `extra_drive`). Changes survive reboots.
+  directly as a disk after `extra_drive`. Changes survive reboots.
+* `FC_DRIVES_DIR=<dir>`: materialize `drives` backing files inside
+  `<dir>/<id>.img` (reusing existing files across restarts).
+* `FC_PERSIST_ROOTFS=1`: with `FC_DRIVES_DIR`, persist `rootfs.ext4`
+  inside `FC_DRIVES_DIR` across `fcctl restart`.
+* `FC_DRIVES_JSON=<json|path>`: runtime JSON array of additional (or
+  override) drive specs merged by `id`.
+* `FC_API=1`, `FC_CTL_DIR=<dir>`, `FC_NODE_IDX=<idx>`: start Firecracker
+  with `--api-sock` instead of `--no-api` and write control metadata
+  (`pid`, `api.sock`, `tap`, `drives.json`, `launch.env`) under
+  `<dir>/<idx>/` for `@rules_firecracker//firecracker:fcctl`.
 * `FC_BOOT_DISK=<path>`, `FC_ROOT_PART`: boot from a partitioned disk
   image instead. The root partition defaults to `/dev/vda2`.
 * `FC_FIRECRACKER=<path>`: run this firecracker binary instead of the
@@ -431,6 +452,7 @@ firecracker_microvm(
 | <a id="firecracker_microvm-initrd"></a>initrd |  an initramfs to boot from. Don't set it together with `rootfs`.   |  `None` |
 | <a id="firecracker_microvm-rootfs"></a>rootfs |  an ext4 image to boot from. Don't set it together with `initrd`.   |  `None` |
 | <a id="firecracker_microvm-extra_drive"></a>extra_drive |  one more writable disk image. It's copied first, so the Bazel output isn't changed. It's `/dev/vda` when booting from an initrd and `/dev/vdb` when booting from a rootfs.   |  `None` |
+| <a id="firecracker_microvm-drives"></a>drives |  list of drive spec dicts or JSON object strings. Keys: `id` (required, <=20 chars), `size_mb` (sparse blank drive created at runtime), `image` (Bazel target copied at runtime), `rate` (`{bw_mbps, iops, burst_bw_mb, burst_ops}`), `cache` (`"Writeback"` default, or `"Unsafe"`), `io_engine` (`"Async"` default, or `"Sync"`), `read_only` (bool), `discard` (bool, requires `"Sync"`), `blk_size` (int), `rotational` (bool), `vhost_user_socket` (socket path or `"$ENV_VAR"`).   |  `[]` |
 | <a id="firecracker_microvm-kernel_cmdline"></a>kernel_cmdline |  kernel boot arguments. Default `console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on`.   |  `"console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on"` |
 | <a id="firecracker_microvm-vcpus"></a>vcpus |  number of vCPUs.   |  `1` |
 | <a id="firecracker_microvm-mem_mib"></a>mem_mib |  guest memory in MiB.   |  `256` |

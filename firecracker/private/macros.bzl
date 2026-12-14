@@ -201,12 +201,101 @@ def firecracker_rootfs(
         **kwargs
     )
 
+_RESERVED_DRIVE_IDS = {
+    "rootfs": True,
+    "boot": True,
+    "extra": True,
+    "persist": True,
+}
+
+def _validate_and_normalize_drives(drives):
+    """Validate RF-2/RF-9 drive specs (dicts or JSON strings) and collect image labels.
+
+    Returns (normalized_specs, image_labels) where `image_labels` is a list of
+    `(placeholder, label)` pairs whose placeholders appear in the encoded JSON
+    under `"image_rloc"` and are expanded via `$(rlocationpath ...)` in a genrule.
+    """
+    normalized = []
+    image_labels = []
+    seen_ids = {}
+    for i, raw in enumerate(drives or []):
+        spec = json.decode(raw) if type(raw) == "string" else dict(raw)
+        if type(spec) != "dict":
+            fail("firecracker_microvm: drives[{}] must be a dict or JSON object string".format(i))
+
+        did = spec.get("id", "")
+        if type(did) != "string" or not did:
+            fail("firecracker_microvm: drives[{}] requires a non-empty string 'id'".format(i))
+        if len(did) > 20:
+            fail("firecracker_microvm: drive id '{}' exceeds 20-byte virtio-blk serial limit".format(did))
+        if did in _RESERVED_DRIVE_IDS:
+            fail("firecracker_microvm: drive id '{}' is reserved".format(did))
+        if did in seen_ids:
+            fail("firecracker_microvm: duplicate drive id '{}'".format(did))
+        seen_ids[did] = True
+
+        cache = spec.get("cache", "Writeback")
+        if cache not in ("Writeback", "Unsafe"):
+            fail("firecracker_microvm: drive '{}' invalid cache '{}' (expected Writeback or Unsafe)".format(did, cache))
+
+        vhost = spec.get("vhost_user_socket")
+        if vhost:
+            out = {
+                "id": did,
+                "cache": cache,
+                "vhost_user_socket": vhost,
+            }
+            if "rotational" in spec and spec["rotational"] != None:
+                out["rotational"] = bool(spec["rotational"])
+            normalized.append(out)
+            continue
+
+        image = spec.get("image")
+        size_mb = spec.get("size_mb", 0)
+        if not image and (not size_mb or size_mb <= 0):
+            fail("firecracker_microvm: drive '{}' requires size_mb > 0, image, or vhost_user_socket".format(did))
+
+        discard = bool(spec.get("discard", False))
+        io_engine = spec.get("io_engine")
+        if io_engine == None:
+            io_engine = "Sync" if discard else "Async"
+        if io_engine not in ("Sync", "Async"):
+            fail("firecracker_microvm: drive '{}' invalid io_engine '{}' (expected Sync or Async)".format(did, io_engine))
+        if discard and io_engine != "Sync":
+            fail("firecracker_microvm: drive '{}' discard=True requires io_engine='Sync'".format(did))
+
+        out = {
+            "id": did,
+            "cache": cache,
+            "io_engine": io_engine,
+            "read_only": bool(spec.get("read_only", False)),
+        }
+        if discard:
+            out["discard"] = True
+        if size_mb and size_mb > 0:
+            out["size_mb"] = int(size_mb)
+        if image:
+            placeholder = "__FC_DRIVE_IMG_RLOC_{}__".format(len(image_labels))
+            image_labels.append((placeholder, image))
+            out["image_rloc"] = placeholder
+        if "blk_size" in spec and spec["blk_size"]:
+            out["blk_size"] = int(spec["blk_size"])
+        if "rotational" in spec and spec["rotational"] != None:
+            out["rotational"] = bool(spec["rotational"])
+        if "rate" in spec and spec["rate"]:
+            rate = dict(spec["rate"])
+            out["rate"] = rate
+
+        normalized.append(out)
+    return normalized, image_labels
+
 def firecracker_microvm(
         name,
         kernel = _DEFAULT_KERNEL,
         initrd = None,
         rootfs = None,
         extra_drive = None,
+        drives = [],
         kernel_cmdline = DEFAULT_KERNEL_CMDLINE,
         vcpus = 1,
         mem_mib = 256,
@@ -219,7 +308,8 @@ def firecracker_microvm(
     The VM's console prints to your terminal. Running it needs `/dev/kvm`.
     The launcher finds the kernel, the boot image and the firecracker binary
     in its runfiles, writes a `vm.json` config into a new temp directory, and
-    runs `firecracker --no-api --config-file vm.json`.
+    runs `firecracker --no-api --config-file vm.json` (or with `--api-sock`
+    when `FC_API=1`).
 
     Set exactly one of `initrd` or `rootfs`:
 
@@ -228,6 +318,17 @@ def firecracker_microvm(
     * `rootfs` boots the ext4 image as `/dev/vda` and adds `root=/dev/vda`
       to the command line. The image is copied first, so the VM can write
       to it. If you set `extra_drive`, it's `/dev/vdb`.
+
+    Additional block devices can be attached with `drives`: a list of dicts
+    or JSON object strings describing blank sparse drives (materialized at
+    runtime via `truncate`), image-backed drives, rate-limited drives, or
+    vhost-user-blk drives (`vhost_user_socket`). Firecracker v1.17.0 serves
+    `VIRTIO_BLK_T_GET_ID` (`/sys/block/vdX/serial`) using the host backing
+    file's `st_dev`/`st_rdev`/`st_ino` (stable across restarts when
+    `FC_DRIVES_DIR` is used); the launcher also passes
+    `ofd.drive_map=<id>:<serial>,...` on the kernel command line and records
+    each drive's `serial` and `guest_dev` in `$FC_CTL_DIR/<idx>/drives.json`
+    so guests can map logical drive IDs to `/dev/vdX` unambiguously.
 
     These environment variables change what happens when you run it:
 
@@ -239,8 +340,17 @@ def firecracker_microvm(
     * `FC_CMDLINE_EXTRA`: add arguments to the kernel command line, like
       `ip=...`.
     * `FC_PERSIST_DISK=<path>`: rootfs mode only. Attach this host file
-      directly as the last disk (`/dev/vdb`, or `/dev/vdc` after an
-      `extra_drive`). Changes survive reboots.
+      directly as a disk after `extra_drive`. Changes survive reboots.
+    * `FC_DRIVES_DIR=<dir>`: materialize `drives` backing files inside
+      `<dir>/<id>.img` (reusing existing files across restarts).
+    * `FC_PERSIST_ROOTFS=1`: with `FC_DRIVES_DIR`, persist `rootfs.ext4`
+      inside `FC_DRIVES_DIR` across `fcctl restart`.
+    * `FC_DRIVES_JSON=<json|path>`: runtime JSON array of additional (or
+      override) drive specs merged by `id`.
+    * `FC_API=1`, `FC_CTL_DIR=<dir>`, `FC_NODE_IDX=<idx>`: start Firecracker
+      with `--api-sock` instead of `--no-api` and write control metadata
+      (`pid`, `api.sock`, `tap`, `drives.json`, `launch.env`) under
+      `<dir>/<idx>/` for `@rules_firecracker//firecracker:fcctl`.
     * `FC_BOOT_DISK=<path>`, `FC_ROOT_PART`: boot from a partitioned disk
       image instead. The root partition defaults to `/dev/vda2`.
     * `FC_FIRECRACKER=<path>`: run this firecracker binary instead of the
@@ -268,6 +378,14 @@ def firecracker_microvm(
       extra_drive: one more writable disk image. It's copied first, so the
         Bazel output isn't changed. It's `/dev/vda` when booting from an
         initrd and `/dev/vdb` when booting from a rootfs.
+      drives: list of drive spec dicts or JSON object strings. Keys:
+        `id` (required, <=20 chars), `size_mb` (sparse blank drive created at
+        runtime), `image` (Bazel target copied at runtime), `rate`
+        (`{bw_mbps, iops, burst_bw_mb, burst_ops}`), `cache` (`"Writeback"`
+        default, or `"Unsafe"`), `io_engine` (`"Async"` default, or `"Sync"`),
+        `read_only` (bool), `discard` (bool, requires `"Sync"`), `blk_size`
+        (int), `rotational` (bool), `vhost_user_socket` (socket path or
+        `"$ENV_VAR"`).
       kernel_cmdline: kernel boot arguments. Default
         `console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on`.
       vcpus: number of vCPUs.
@@ -286,14 +404,47 @@ def firecracker_microvm(
     boot_kind = "initrd" if initrd != None else "rootfs"
     runner_src = "_" + name + "__runner.sh"
 
-    srcs = [kernel, boot_label, firecracker, _RUNNER_TPL]
-    data = [kernel, boot_label, firecracker]
+    srcs = [kernel, boot_label, firecracker, _JQ, _RUNNER_TPL]
+    data = [kernel, boot_label, firecracker, _JQ]
     if extra_drive != None:
         srcs.append(extra_drive)
         data.append(extra_drive)
         extra_drive_rloc_expr = "$(rlocationpath {})".format(extra_drive)
     else:
         extra_drive_rloc_expr = ""
+
+    normalized_drives, drive_image_labels = _validate_and_normalize_drives(drives)
+    if normalized_drives:
+        drives_json_name = "_" + name + "__drives_json"
+        drives_json_file = drives_json_name + ".json"
+        drives_json_raw = json.encode(normalized_drives).replace("$", "$$")
+        sed_parts = []
+        img_srcs = []
+        for placeholder, img_label in drive_image_labels:
+            sed_parts.append("-e 's|{}|$(rlocationpath {})|g'".format(placeholder, img_label))
+            img_srcs.append(img_label)
+            data.append(img_label)
+        if sed_parts:
+            drives_cmd = (
+                "cat <<'__FC_DRIVES_EOF__' | sed {seds} > $@\n{payload}\n__FC_DRIVES_EOF__"
+            ).format(seds = " ".join(sed_parts), payload = drives_json_raw)
+        else:
+            drives_cmd = "cat <<'__FC_DRIVES_EOF__' > $@\n{payload}\n__FC_DRIVES_EOF__".format(
+                payload = drives_json_raw,
+            )
+        native.genrule(
+            name = drives_json_name,
+            srcs = _uniq(img_srcs),
+            outs = [drives_json_file],
+            cmd = drives_cmd,
+            tags = ["manual"],
+            visibility = ["//visibility:private"],
+        )
+        srcs.append(":" + drives_json_name)
+        data.append(":" + drives_json_name)
+        drives_json_rloc_expr = "$(rlocationpath :{})".format(drives_json_name)
+    else:
+        drives_json_rloc_expr = ""
 
     native.genrule(
         name = name + "__gen_runner",
@@ -304,8 +455,10 @@ def firecracker_microvm(
             "-e 's|@@KERNEL_RLOC@@|$(rlocationpath {kernel})|g' " +
             "-e 's|@@BOOT_RLOC@@|$(rlocationpath {boot})|g' " +
             "-e 's|@@FIRECRACKER_RLOC@@|$(rlocationpath {fc})|g' " +
+            "-e 's|@@JQ_RLOC@@|$(rlocationpath {jq})|g' " +
             "-e 's|@@BOOT_KIND@@|{kind}|g' " +
             "-e 's|@@EXTRA_DRIVE_RLOC@@|{extra}|g' " +
+            "-e 's|@@DRIVES_JSON_RLOC@@|{drives_json}|g' " +
             "-e 's|@@KERNEL_CMDLINE@@|{cmdline}|g' " +
             "-e 's|@@VCPUS@@|{vcpus}|g' " +
             "-e 's|@@MEM_MIB@@|{mem_mib}|g' " +
@@ -314,8 +467,10 @@ def firecracker_microvm(
             kernel = kernel,
             boot = boot_label,
             fc = firecracker,
+            jq = _JQ,
             kind = boot_kind,
             extra = extra_drive_rloc_expr,
+            drives_json = drives_json_rloc_expr,
             cmdline = kernel_cmdline,
             vcpus = vcpus,
             mem_mib = mem_mib,

@@ -102,10 +102,38 @@ firecracker_microvm(
     rootfs = "fake_disk.img",
 )
 
+firecracker_microvm(
+    name = "fake_drives_vm",
+    drives = [
+        {
+            "id": "nvme0",
+            "size_mb": 4,
+            "cache": "Writeback",
+            "io_engine": "Async",
+        },
+        '{"id":"hdd0","size_mb":8,"rotational":true,"rate":{"bw_mbps":150,"iops":120,"burst_ops":200}}',
+        {
+            "id": "seed0",
+            "image": "fake_disk.img",
+            "read_only": True,
+            "io_engine": "Sync",
+            "discard": False,
+        },
+        {
+            "id": "fault0",
+            "vhost_user_socket": "$FC_DRIVE_SOCK_fault0",
+        },
+    ],
+    firecracker = "fake_firecracker.sh",
+    initrd = "fake_initrd.cpio.gz",
+    kernel = "fake_kernel.bin",
+)
+
 sh_test(
     name = "runner_test",
     srcs = ["runner_test.sh"],
     data = _COMMON_DATA + [
+        ":fake_drives_vm",
         ":fake_initrd_vm",
         ":fake_rootfs_extra_vm",
         ":fake_rootfs_vm",
